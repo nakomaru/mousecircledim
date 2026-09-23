@@ -62,11 +62,6 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
 wtsapi32 = ctypes.windll.wtsapi32
-winmm = ctypes.windll.winmm
-winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
-winmm.timeBeginPeriod.restype = wintypes.UINT
-winmm.timeEndPeriod.argtypes = [wintypes.UINT]
-winmm.timeEndPeriod.restype = wintypes.UINT
 
 # --- DPI awareness (must run before Magnification init) -------------------
 try:
@@ -244,6 +239,38 @@ _DEFAULTS = {
 # Fixed layout constants (not user-configurable).
 PADDING = 1
 TOPMOST_REASSERT_INTERVAL = 0.5
+# Cap on a ring's outer extent in px; bounds every window and the 3x
+# supersample buffer in aa_ring.
+MAX_RING_EXTENT = 512
+# Byte budget for cached ripple frames across all colors; frames past it are
+# rendered on demand.
+RIPPLE_CACHE_BUDGET = 64 * 1024 * 1024
+RIPPLE_POOL_MAX = 8
+
+# Editable [circle] settings: (key, label, kind, min, max, step), kind one of
+# "int" | "f1" | "f2" | "bool" | "color". Each is loaded into a module global
+# named after its key, clamped to [min, max].
+CIRCLE_FIELDS = [
+    ("IDLE_COLOR",            "Idle color (R G B)",    "color", 0.0, 1.0, 0.05),
+    ("LEFT_CLICK_COLOR",      "Left-click color",      "color", 0.0, 1.0, 0.05),
+    ("RIGHT_CLICK_COLOR",     "Right-click color",     "color", 0.0, 1.0, 0.05),
+    ("MIDDLE_CLICK_COLOR",    "Middle-click color",    "color", 0.0, 1.0, 0.05),
+    ("RING_ENABLED",          "Ring enabled",          "bool",  None, None, None),
+    ("RING_RADIUS",           "Ring radius (px)",      "int",   1,   500, 1),
+    ("RING_THICKNESS",        "Ring thickness (px)",   "int",   1,    60, 1),
+    ("RING_ALPHA_CENTER",     "Ring alpha (center)",   "f2",    0.0, 1.0, 0.05),
+    ("RING_ALPHA_EDGE",       "Ring alpha (edge)",     "f2",    0.0, 1.0, 0.05),
+    ("HALO_ENABLED",          "Halo enabled",          "bool",  None, None, None),
+    ("HALO_THICKNESS_FACTOR", "Halo thickness ×",      "int",   1,    10, 1),
+    ("HALO_COLOR_SCALE",      "Halo color scale",      "f2",    0.0, 1.0, 0.05),
+    ("HALO_ALPHA_INNER",      "Halo alpha (inner)",    "f2",    0.0, 1.0, 0.05),
+    ("HALO_ALPHA_OUTER",      "Halo alpha (outer)",    "f2",    0.0, 1.0, 0.05),
+    ("RIPPLE_ENABLED",        "Ripple enabled",        "bool",  None, None, None),
+    ("RIPPLE_THICKNESS",      "Ripple thickness (px)", "int",   1,    40, 1),
+    ("RIPPLE_SIZE_FACTOR",    "Ripple size ×",         "f1",    1.0, 10.0, 0.1),
+    ("RIPPLE_DURATION",       "Ripple duration (s)",   "f1",    0.1, 10.0, 0.1),
+    ("TARGET_FPS",            "Target FPS",            "int",   15,  240, 5),
+]
 
 _cfg = configparser.ConfigParser()
 for sec, opts in _DEFAULTS.items():
@@ -271,31 +298,28 @@ def _int_list(s):
     return [int(x.strip()) for x in s.split(",") if x.strip()]
 
 
-_c = _cfg["circle"]
-IDLE_COLOR         = _tuple(_c["IDLE_COLOR"])
-LEFT_CLICK_COLOR   = _tuple(_c["LEFT_CLICK_COLOR"])
-RIGHT_CLICK_COLOR  = _tuple(_c["RIGHT_CLICK_COLOR"])
-MIDDLE_CLICK_COLOR = _tuple(_c["MIDDLE_CLICK_COLOR"])
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
 
-RING_RADIUS       = _c.getint("RING_RADIUS")
-RING_THICKNESS    = _c.getint("RING_THICKNESS")
-RING_ALPHA_CENTER = _c.getfloat("RING_ALPHA_CENTER")
-RING_ALPHA_EDGE   = _c.getfloat("RING_ALPHA_EDGE")
 
-HALO_ENABLED          = _c.getboolean("HALO_ENABLED")
-HALO_THICKNESS_FACTOR = _c.getint("HALO_THICKNESS_FACTOR")
-HALO_COLOR_SCALE      = _c.getfloat("HALO_COLOR_SCALE")
-HALO_ALPHA_INNER      = _c.getfloat("HALO_ALPHA_INNER")
-HALO_ALPHA_OUTER      = _c.getfloat("HALO_ALPHA_OUTER")
+def _read_circle():
+    """Parse [circle] per CIRCLE_FIELDS. Raises ValueError on bad input."""
+    c = _cfg["circle"]
+    values = {}
+    for key, _label, kind, lo, hi, _step in CIRCLE_FIELDS:
+        if kind == "color":
+            rgb = (_tuple(c[key]) + (0.0, 0.0, 0.0))[:3]
+            values[key] = tuple(_clamp(v, lo, hi) for v in rgb)
+        elif kind == "bool":
+            values[key] = c.getboolean(key)
+        elif kind == "int":
+            values[key] = _clamp(c.getint(key), lo, hi)
+        else:
+            values[key] = _clamp(c.getfloat(key), lo, hi)
+    return values
 
-RING_ENABLED     = _c.getboolean("RING_ENABLED")
-RIPPLE_ENABLED   = _c.getboolean("RIPPLE_ENABLED")
-RIPPLE_THICKNESS = _c.getint("RIPPLE_THICKNESS")
-RIPPLE_SIZE_FACTOR = _c.getfloat("RIPPLE_SIZE_FACTOR")
-RIPPLE_DURATION  = _c.getfloat("RIPPLE_DURATION")
 
-TARGET_FPS = _c.getint("TARGET_FPS")
-CIRCLE_ENABLED = _c.getboolean("ENABLED")
+CIRCLE_ENABLED = _cfg["circle"].getboolean("ENABLED")
 
 LEVELS = _int_list(_cfg["dim"]["LEVELS"])
 INITIAL_LEVEL = _cfg["dim"].getint("LAST_LEVEL")
@@ -329,15 +353,27 @@ def _odd(n):
     return n if n % 2 == 1 else n + 1
 
 
-def _window_size(ring_radius_max, stroke_thickness):
-    halo_t = stroke_thickness * HALO_THICKNESS_FACTOR if HALO_ENABLED else 0
-    extent = ring_radius_max + max(stroke_thickness, halo_t) / 2 + PADDING
-    return _odd(extent * 2)
+def _stroke_extent(thickness):
+    halo_t = thickness * HALO_THICKNESS_FACTOR if HALO_ENABLED else 0
+    return max(thickness, halo_t) / 2
+
+
+def _fit_radius(radius, thickness):
+    return max(0, min(radius, MAX_RING_EXTENT - _stroke_extent(thickness)))
+
+
+def _window_size(radius, thickness):
+    return _odd((radius + _stroke_extent(thickness) + PADDING) * 2)
+
+
+def _ripple_frame_count():
+    return max(1, int(round(RIPPLE_DURATION * TARGET_FPS)))
 
 
 _IDLE_RGB = _LEFT_RGB = _RIGHT_RGB = _MIDDLE_RGB = (0, 0, 0)
 _RING_ALPHA_CENTER_U8 = _RING_ALPHA_EDGE_U8 = 0
 _HALO_ALPHA_INNER_U8 = _HALO_ALPHA_OUTER_U8 = 0
+CURSOR_RADIUS = RIPPLE_RADIUS = 0
 CURSOR_WINDOW_SIZE = 0
 RIPPLE_WINDOW_SIZE = 0
 
@@ -346,6 +382,7 @@ def recompute_derived():
     global _IDLE_RGB, _LEFT_RGB, _RIGHT_RGB, _MIDDLE_RGB
     global _RING_ALPHA_CENTER_U8, _RING_ALPHA_EDGE_U8
     global _HALO_ALPHA_INNER_U8, _HALO_ALPHA_OUTER_U8
+    global CURSOR_RADIUS, RIPPLE_RADIUS
     global CURSOR_WINDOW_SIZE, RIPPLE_WINDOW_SIZE
     _IDLE_RGB   = _rgb255(IDLE_COLOR)
     _LEFT_RGB   = _rgb255(LEFT_CLICK_COLOR)
@@ -355,50 +392,28 @@ def recompute_derived():
     _RING_ALPHA_EDGE_U8   = _u8(RING_ALPHA_EDGE)
     _HALO_ALPHA_INNER_U8  = _u8(HALO_ALPHA_INNER)
     _HALO_ALPHA_OUTER_U8  = _u8(HALO_ALPHA_OUTER)
-    CURSOR_WINDOW_SIZE = _window_size(RING_RADIUS, RING_THICKNESS)
-    RIPPLE_WINDOW_SIZE = _window_size(RING_RADIUS * RIPPLE_SIZE_FACTOR, RIPPLE_THICKNESS)
+    CURSOR_RADIUS = _fit_radius(RING_RADIUS, RING_THICKNESS)
+    RIPPLE_RADIUS = _fit_radius(RING_RADIUS * RIPPLE_SIZE_FACTOR, RIPPLE_THICKNESS)
+    CURSOR_WINDOW_SIZE = _window_size(CURSOR_RADIUS, RING_THICKNESS)
+    RIPPLE_WINDOW_SIZE = _window_size(RIPPLE_RADIUS, RIPPLE_THICKNESS)
 
 
-recompute_derived()
-
-
-def apply_circle_settings_from_cfg():
-    """Re-read [circle] into module globals + recompute derived. Returns
-    True if CURSOR_WINDOW_SIZE changed (caller should recreate cursor window)."""
-    global IDLE_COLOR, LEFT_CLICK_COLOR, RIGHT_CLICK_COLOR, MIDDLE_CLICK_COLOR
-    global RING_RADIUS, RING_THICKNESS, RING_ALPHA_CENTER, RING_ALPHA_EDGE
-    global HALO_ENABLED, HALO_THICKNESS_FACTOR, HALO_COLOR_SCALE
-    global HALO_ALPHA_INNER, HALO_ALPHA_OUTER
-    global RING_ENABLED, RIPPLE_ENABLED
-    global RIPPLE_THICKNESS, RIPPLE_SIZE_FACTOR, RIPPLE_DURATION
-    global TARGET_FPS
+def load_circle_settings():
+    """Load [circle] into module globals and recompute derived values.
+    Returns True if CURSOR_WINDOW_SIZE changed. Raises ValueError on an
+    unparsable setting, leaving the globals untouched."""
     old_size = CURSOR_WINDOW_SIZE
-    c = _cfg["circle"]
-    try:
-        IDLE_COLOR         = _tuple(c["IDLE_COLOR"])
-        LEFT_CLICK_COLOR   = _tuple(c["LEFT_CLICK_COLOR"])
-        RIGHT_CLICK_COLOR  = _tuple(c["RIGHT_CLICK_COLOR"])
-        MIDDLE_CLICK_COLOR = _tuple(c["MIDDLE_CLICK_COLOR"])
-        RING_RADIUS       = c.getint("RING_RADIUS")
-        RING_THICKNESS    = c.getint("RING_THICKNESS")
-        RING_ALPHA_CENTER = c.getfloat("RING_ALPHA_CENTER")
-        RING_ALPHA_EDGE   = c.getfloat("RING_ALPHA_EDGE")
-        HALO_ENABLED          = c.getboolean("HALO_ENABLED")
-        HALO_THICKNESS_FACTOR = c.getint("HALO_THICKNESS_FACTOR")
-        HALO_COLOR_SCALE      = c.getfloat("HALO_COLOR_SCALE")
-        HALO_ALPHA_INNER      = c.getfloat("HALO_ALPHA_INNER")
-        HALO_ALPHA_OUTER      = c.getfloat("HALO_ALPHA_OUTER")
-        RING_ENABLED     = c.getboolean("RING_ENABLED")
-        RIPPLE_ENABLED   = c.getboolean("RIPPLE_ENABLED")
-        RIPPLE_THICKNESS = c.getint("RIPPLE_THICKNESS")
-        RIPPLE_SIZE_FACTOR = c.getfloat("RIPPLE_SIZE_FACTOR")
-        RIPPLE_DURATION  = c.getfloat("RIPPLE_DURATION")
-        TARGET_FPS = c.getint("TARGET_FPS")
-    except Exception as e:
-        sys.stderr.write(f"invalid circle setting: {e}\n")
-        return False
+    globals().update(_read_circle())
     recompute_derived()
     return CURSOR_WINDOW_SIZE != old_size
+
+
+try:
+    load_circle_settings()
+except ValueError as e:
+    sys.stderr.write(f"invalid circle setting, using defaults: {e}\n")
+    _cfg["circle"].update(_DEFAULTS["circle"])
+    load_circle_settings()
 
 
 # --- icons ----------------------------------------------------------------
@@ -494,7 +509,7 @@ class LayeredWindow:
     CLASS_NAME = "MouseCircleLayered"
     _class_registered = False
 
-    def __init__(self, size, session_notify=False):
+    def __init__(self, size, session_notify=False, visible=True):
         self.size = size
         self.hinst = kernel32.GetModuleHandleW(None)
         self.on_session_change = None
@@ -520,7 +535,8 @@ class LayeredWindow:
         self._create_dib()
         if session_notify:
             wtsapi32.WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION)
-        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        if visible:
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
 
     def _create_dib(self):
         bi = BITMAPINFO()
@@ -604,69 +620,109 @@ class LayeredWindow:
 
 # --- mouse-circle engine (runs in its own thread) -------------------------
 class MouseCircle:
+    """Owns every layered window and all render state. Runs on its own thread;
+    other threads only flip flags (enabled, request_settings_reload, post_exit)."""
+
     def __init__(self):
         self.running = True
         self.enabled = CIRCLE_ENABLED
         self.visible = True  # session state
         self.cursor_window = None
         self.ripples = []
+        self._ripple_pool = []
         self._ready = threading.Event()
-        self._reconfig_pending = False
+        self._settings_pending = False
         self._cursor_tile_cache = {}
         self._ripple_frame_cache = {}
+        self._ripple_cache_bytes = 0
+        self._prewarm = None
+        self._max_build_s = 0.0
         self._last_pos = None
         self._last_color = None
         self._cursor_drawn = False
         self._cursor_shown = False
 
-    def invalidate_caches(self):
-        self._cursor_tile_cache.clear()
-        self._ripple_frame_cache.clear()
-        self._cursor_drawn = False
-        self._last_pos = None
-        self._last_color = None
-
-    def request_reconfigure(self):
-        self._reconfig_pending = True
+    def request_settings_reload(self):
+        self._settings_pending = True
 
     def set_enabled(self, value):
         self.enabled = bool(value)
-        if self.cursor_window is not None:
-            self.cursor_window.show(self.enabled and self.visible)
-            if not self.enabled:
-                for r in self.ripples:
-                    r["window"].destroy()
-                self.ripples = []
-            else:
-                self._cursor_drawn = False
-                self._last_pos = None
-                self._last_color = None
+
+    def _cursor_wanted(self):
+        return self.enabled and self.visible and RING_ENABLED
 
     def _on_session_change(self, code):
         if code == WTS_SESSION_LOCK:
             self.visible = False
-            self.cursor_window.show(False)
-            for r in self.ripples:
-                r["window"].show(False)
         elif code == WTS_SESSION_UNLOCK:
             self.visible = True
-            if self.enabled:
-                self.cursor_window.show(True)
-                for r in self.ripples:
-                    r["window"].show(True)
+
+    def _clear_caches(self):
+        self._cursor_tile_cache.clear()
+        self._ripple_frame_cache.clear()
+        self._ripple_cache_bytes = 0
+        self._cursor_drawn = False
+        self._last_pos = None
+        self._last_color = None
+
+    def _apply_settings(self):
+        self._settings_pending = False
+        try:
+            resized = load_circle_settings()
+        except ValueError as e:
+            sys.stderr.write(f"invalid circle setting: {e}\n")
+            return
+        if resized:
+            try:
+                self._recreate_cursor_window()
+            except Exception as e:
+                sys.stderr.write(f"reconfigure failed: {e}\n")
+        self._clear_caches()
+        self._prewarm = self._prewarm_jobs()
+
+    def _recreate_cursor_window(self):
+        old = self.cursor_window
+        self.cursor_window = LayeredWindow(
+            CURSOR_WINDOW_SIZE, session_notify=True, visible=self._cursor_wanted())
+        self.cursor_window.on_session_change = self._on_session_change
+        self._cursor_shown = self._cursor_wanted()
+        self.cursor_window.bring_to_top()
+        old.destroy()
+
+    # --- ripple windows ---
+    def _acquire_ripple_window(self):
+        while self._ripple_pool:
+            w = self._ripple_pool.pop()
+            if w.size == RIPPLE_WINDOW_SIZE:
+                return w
+            w.destroy()
+        return LayeredWindow(RIPPLE_WINDOW_SIZE, visible=False)
+
+    def _release_ripple_window(self, w):
+        if w.size == RIPPLE_WINDOW_SIZE and len(self._ripple_pool) < RIPPLE_POOL_MAX:
+            w.show(False)
+            self._ripple_pool.append(w)
+        else:
+            w.destroy()
+
+    def _release_all_ripples(self):
+        for r in self.ripples:
+            self._release_ripple_window(r["window"])
+        self.ripples = []
 
     def _spawn_ripple(self, x, y, color):
         if not RIPPLE_ENABLED:
             return
         try:
-            w = LayeredWindow(RIPPLE_WINDOW_SIZE)
+            w = self._acquire_ripple_window()
         except Exception as e:
             sys.stderr.write(f"ripple window failed: {e}\n")
             return
-        self.ripples.append({
-            "start": time.monotonic(), "color": color,
-            "x": x, "y": y, "window": w, "last_frame": -1,
-        })
+        r = {"start": time.monotonic(), "color": color,
+             "x": x, "y": y, "window": w, "last_frame": 0}
+        self._show_ripple_frame(r, 0, _ripple_frame_count())
+        w.show(True)
+        self.ripples.append(r)
 
     def _poll_buttons(self, x, y):
         pressed_color = None
@@ -689,6 +745,7 @@ class MouseCircle:
                 pressed_color = color
         return pressed_color
 
+    # --- tile building + caches ---
     def _build_cursor_bytes(self, color):
         size = self.cursor_window.size
         center = size // 2
@@ -696,7 +753,7 @@ class MouseCircle:
         halo_rgb = (tuple(int(c * HALO_COLOR_SCALE) for c in color)
                     if HALO_ENABLED else None)
         aa_ring(
-            img, center, center, RING_RADIUS, RING_THICKNESS, color,
+            img, center, center, CURSOR_RADIUS, RING_THICKNESS, color,
             _RING_ALPHA_CENTER_U8, _RING_ALPHA_EDGE_U8,
             halo_rgb=halo_rgb,
             halo_thickness=RING_THICKNESS * HALO_THICKNESS_FACTOR,
@@ -715,7 +772,7 @@ class MouseCircle:
     def _build_ripple_frame(self, color, size, frame_idx, frame_count):
         t = frame_idx / frame_count
         progress = 1 - (1 - (t - 1) ** 2) ** 0.5
-        radius = int(RING_RADIUS * RIPPLE_SIZE_FACTOR * progress)
+        radius = int(RIPPLE_RADIUS * progress)
         fade = max(0.0, 1.0 - t)
         center = size // 2
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -732,39 +789,69 @@ class MouseCircle:
         return premultiply_bgra(img)
 
     def _ripple_frame_bytes(self, color, size, frame_idx, frame_count):
-        key = (color, size)
-        cache = self._ripple_frame_cache.get(key)
-        if cache is None or len(cache) != frame_count:
-            cache = [None] * frame_count
-            self._ripple_frame_cache[key] = cache
-        b = cache[frame_idx]
+        # frame_count is fixed between settings reloads, which clear the cache.
+        key = (color, size, frame_idx)
+        b = self._ripple_frame_cache.get(key)
         if b is None:
             b = self._build_ripple_frame(color, size, frame_idx, frame_count)
-            cache[frame_idx] = b
+            if self._ripple_cache_bytes + len(b) <= RIPPLE_CACHE_BUDGET:
+                self._ripple_frame_cache[key] = b
+                self._ripple_cache_bytes += len(b)
         return b
+
+    def _prewarm_jobs(self):
+        for color in (_IDLE_RGB, _LEFT_RGB, _RIGHT_RGB, _MIDDLE_RGB):
+            yield lambda color=color: self._cursor_bytes(color)
+        if not RIPPLE_ENABLED:
+            return
+        size = RIPPLE_WINDOW_SIZE
+        frame_bytes = size * size * 4
+        frame_count = _ripple_frame_count()
+        for color in (_LEFT_RGB, _RIGHT_RGB, _MIDDLE_RGB):
+            for i in range(frame_count):
+                if self._ripple_cache_bytes + frame_bytes > RIPPLE_CACHE_BUDGET:
+                    return
+                yield lambda color=color, i=i: self._ripple_frame_bytes(
+                    color, size, i, frame_count)
+
+    def _run_prewarm(self, deadline):
+        """Build cached tiles while the time left before deadline exceeds the
+        slowest build seen so far."""
+        while self._prewarm is not None:
+            start = time.monotonic()
+            if deadline - start <= self._max_build_s:
+                return
+            job = next(self._prewarm, None)
+            if job is None:
+                self._prewarm = None
+                return
+            job()
+            self._max_build_s = max(self._max_build_s, time.monotonic() - start)
+
+    # --- per-frame rendering ---
+    def _show_ripple_frame(self, r, frame_idx, frame_count):
+        w = r["window"]
+        center = w.size // 2
+        w.update_at(
+            r["x"] - center, r["y"] - center,
+            self._ripple_frame_bytes(r["color"], w.size, frame_idx, frame_count),
+        )
 
     def _render_ripples(self):
         now = time.monotonic()
-        frame_count = max(1, int(round(RIPPLE_DURATION * max(1, TARGET_FPS))))
+        frame_count = _ripple_frame_count()
         alive = []
         for r in self.ripples:
             t = (now - r["start"]) / RIPPLE_DURATION
             if t >= 1.0:
-                r["window"].destroy()
+                self._release_ripple_window(r["window"])
                 continue
             alive.append(r)
-            frame_idx = int(t * frame_count)
-            if frame_idx >= frame_count:
-                frame_idx = frame_count - 1
+            frame_idx = min(int(t * frame_count), frame_count - 1)
             if frame_idx == r["last_frame"]:
                 continue
             r["last_frame"] = frame_idx
-            size = r["window"].size
-            center = size // 2
-            r["window"].update_at(
-                r["x"] - center, r["y"] - center,
-                self._ripple_frame_bytes(r["color"], size, frame_idx, frame_count),
-            )
+            self._show_ripple_frame(r, frame_idx, frame_count)
         self.ripples = alive
 
     def _render(self):
@@ -798,76 +885,54 @@ class MouseCircle:
             win32con.VK_RBUTTON: win32api.GetKeyState(win32con.VK_RBUTTON),
             win32con.VK_MBUTTON: win32api.GetKeyState(win32con.VK_MBUTTON),
         }
+        self._prewarm = self._prewarm_jobs()
         self._ready.set()
 
         msg = MSG()
         next_tick = time.monotonic()
-        next_topmost = time.monotonic() + TOPMOST_REASSERT_INTERVAL
-        winmm.timeBeginPeriod(1)
-        try:
-            while self.running:
-                while user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
-                    if msg.message == WM_QUIT:
-                        self.running = False
-                        break
-                    user32.TranslateMessage(byref(msg))
-                    user32.DispatchMessageW(byref(msg))
-                if not self.running:
+        next_topmost = next_tick + TOPMOST_REASSERT_INTERVAL
+        while self.running:
+            while user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
+                if msg.message == WM_QUIT:
+                    self.running = False
                     break
-                if self._reconfig_pending:
-                    self._reconfig_pending = False
-                    try:
-                        old = self.cursor_window
-                        self.cursor_window = LayeredWindow(
-                            CURSOR_WINDOW_SIZE, session_notify=True)
-                        self.cursor_window.on_session_change = self._on_session_change
-                        self._cursor_shown = True
-                        if not (self.enabled and self.visible and RING_ENABLED):
-                            self.cursor_window.show(False)
-                            self._cursor_shown = False
-                        self.cursor_window.bring_to_top()
-                        old.destroy()
-                        self._cursor_tile_cache.clear()
-                        self._ripple_frame_cache.clear()
-                        self._cursor_drawn = False
-                        self._last_pos = None
-                        self._last_color = None
-                    except Exception as e:
-                        sys.stderr.write(f"reconfigure failed: {e}\n")
-                desired_cursor_shown = (
-                    self.enabled and self.visible and RING_ENABLED)
-                if desired_cursor_shown != self._cursor_shown:
-                    self.cursor_window.show(desired_cursor_shown)
-                    self._cursor_shown = desired_cursor_shown
-                    if not desired_cursor_shown:
-                        self._cursor_drawn = False
-                if self.enabled and self.visible:
-                    try:
-                        self._render()
-                    except Exception as e:
-                        sys.stderr.write(f"render error: {e}\n")
-                        time.sleep(0.5)
-                elif self.ripples:
-                    # drain any leftover ripples when disabled mid-animation
-                    for r in self.ripples:
-                        r["window"].destroy()
-                    self.ripples = []
-                now_mono = time.monotonic()
-                if now_mono >= next_topmost:
-                    if (self.enabled and self.visible and RING_ENABLED
-                            and self.cursor_window is not None):
-                        self.cursor_window.bring_to_top()
-                    next_topmost = now_mono + TOPMOST_REASSERT_INTERVAL
-                next_tick += 1 / max(1, TARGET_FPS)
-                sleep = next_tick - time.monotonic()
-                if sleep > 0:
-                    time.sleep(sleep)
-                else:
-                    next_tick = time.monotonic()
-        finally:
-            winmm.timeEndPeriod(1)
-        for r in self.ripples:
-            r["window"].destroy()
+                user32.TranslateMessage(byref(msg))
+                user32.DispatchMessageW(byref(msg))
+            if not self.running:
+                break
+            if self._settings_pending:
+                self._apply_settings()
+            desired_cursor_shown = self._cursor_wanted()
+            if desired_cursor_shown != self._cursor_shown:
+                self.cursor_window.show(desired_cursor_shown)
+                self._cursor_shown = desired_cursor_shown
+                if not desired_cursor_shown:
+                    self._cursor_drawn = False
+            if self.enabled and self.visible:
+                try:
+                    self._render()
+                except Exception as e:
+                    sys.stderr.write(f"render error: {e}\n")
+                    time.sleep(0.5)
+            elif self.ripples:
+                self._release_all_ripples()
+            now_mono = time.monotonic()
+            if now_mono >= next_topmost:
+                if desired_cursor_shown:
+                    self.cursor_window.bring_to_top()
+                next_topmost = now_mono + TOPMOST_REASSERT_INTERVAL
+            next_tick += 1 / TARGET_FPS
+            if self.enabled:
+                self._run_prewarm(next_tick)
+            sleep = next_tick - time.monotonic()
+            if sleep > 0:
+                time.sleep(sleep)
+            else:
+                next_tick = time.monotonic()
+        self._release_all_ripples()
+        for w in self._ripple_pool:
+            w.destroy()
+        self._ripple_pool = []
         if self.cursor_window is not None:
             self.cursor_window.destroy()
 
@@ -896,7 +961,6 @@ class App:
         self._current = 0.0
         self._save_job = None
         self._settings_win = None
-        self._reconfig_job = None
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1058,30 +1122,6 @@ class App:
         except Exception:
             pass
 
-        # kind: "int" | "f1" | "f2" | "bool" | "color"
-        # (section, key, label, kind, min, max, step)
-        FIELDS = [
-            ("circle", "IDLE_COLOR",         "Idle color (R G B)",     "color"),
-            ("circle", "LEFT_CLICK_COLOR",   "Left-click color",       "color"),
-            ("circle", "RIGHT_CLICK_COLOR",  "Right-click color",      "color"),
-            ("circle", "MIDDLE_CLICK_COLOR", "Middle-click color",     "color"),
-            ("circle", "RING_ENABLED",       "Ring enabled",           "bool"),
-            ("circle", "RING_RADIUS",        "Ring radius (px)",       "int",  1,  500, 1),
-            ("circle", "RING_THICKNESS",     "Ring thickness (px)",    "int",  1,   60, 1),
-            ("circle", "RING_ALPHA_CENTER",  "Ring alpha (center)",    "f2",   0.0, 1.0, 0.05),
-            ("circle", "RING_ALPHA_EDGE",    "Ring alpha (edge)",      "f2",   0.0, 1.0, 0.05),
-            ("circle", "HALO_ENABLED",          "Halo enabled",        "bool"),
-            ("circle", "HALO_THICKNESS_FACTOR", "Halo thickness ×",    "int",  1,  10, 1),
-            ("circle", "HALO_COLOR_SCALE",      "Halo color scale",    "f2",   0.0, 1.0, 0.05),
-            ("circle", "HALO_ALPHA_INNER",      "Halo alpha (inner)",  "f2",   0.0, 1.0, 0.05),
-            ("circle", "HALO_ALPHA_OUTER",      "Halo alpha (outer)",  "f2",   0.0, 1.0, 0.05),
-            ("circle", "RIPPLE_ENABLED",   "Ripple enabled",           "bool"),
-            ("circle", "RIPPLE_THICKNESS", "Ripple thickness (px)",    "int",  1,  40, 1),
-            ("circle", "RIPPLE_SIZE_FACTOR", "Ripple size ×",          "f1",   1.0, 10.0, 0.1),
-            ("circle", "RIPPLE_DURATION",  "Ripple duration (s)",      "f1",   0.1, 10.0, 0.1),
-            ("circle", "TARGET_FPS",       "Target FPS",               "int",  15, 240, 5),
-        ]
-
         def bind_wheel(spin):
             def on_wheel(e):
                 spin.invoke("buttonup" if e.delta > 0 else "buttondown")
@@ -1092,14 +1132,14 @@ class App:
 
         def make_spin(parent, kind, lo, hi, step, initial, build_edit):
             """build_edit(var) -> on_edit callable. Ensures closure captures
-            this iteration's var, not the loop's trailing binding."""
+            this iteration's var, not the loop's trailing binding. The var
+            trace fires for typing, arrow clicks, and the wheel."""
             fmt = FMT[kind]
             var = tk.StringVar(value=fmt % float(initial))
             on_edit = build_edit(var)
             sp = tk.Spinbox(
                 parent, from_=lo, to=hi, increment=step, format=fmt,
                 textvariable=var, width=7, justify="right",
-                command=on_edit,
             )
             var.trace_add("write", lambda *_: on_edit())
             bind_wheel(sp)
@@ -1108,25 +1148,39 @@ class App:
         frame = tk.Frame(win, padx=12, pady=12)
         frame.pack(fill="both", expand=True)
 
+        section = "circle"
         reset_actions = []
+        batch = {"active": False}
 
-        def commit(section, key, value):
-            _cfg[section][key] = value
+        def apply_changes():
             self._schedule_save()
-            self._apply_live()
+            self.mouse.request_settings_reload()
 
-        for row, spec in enumerate(FIELDS):
-            section, key, label, kind = spec[:4]
+        def commit(key, value):
+            _cfg[section][key] = value
+            if not batch["active"]:
+                apply_changes()
+
+        def reset_all():
+            batch["active"] = True
+            try:
+                for a in reset_actions:
+                    a()
+            finally:
+                batch["active"] = False
+            apply_changes()
+
+        for row, (key, label, kind, lo, hi, step) in enumerate(CIRCLE_FIELDS):
             tk.Label(frame, text=label, anchor="w").grid(
                 row=row, column=0, sticky="w", padx=(0, 10), pady=2)
 
             if kind == "bool":
                 var = tk.BooleanVar(value=_cfg[section].getboolean(key))
-                def make_cb(section=section, key=key, var=var):
-                    def cb(*_):
-                        commit(section, key, "true" if var.get() else "false")
-                    return cb
-                tk.Checkbutton(frame, variable=var, command=make_cb()).grid(
+                var.trace_add(
+                    "write",
+                    lambda *_, key=key, var=var: commit(
+                        key, "true" if var.get() else "false"))
+                tk.Checkbutton(frame, variable=var).grid(
                     row=row, column=1, sticky="w", pady=2)
                 default_str = _DEFAULTS[section][key]
                 reset_actions.append(
@@ -1138,16 +1192,17 @@ class App:
                 holder = tk.Frame(frame)
                 holder.grid(row=row, column=1, sticky="w", pady=2)
                 stringvars = []
-                def color_on_edit(section=section, key=key, svs=stringvars):
+                def color_on_edit(key=key, svs=stringvars):
                     try:
                         parts = ["%.2f" % float(sv.get()) for sv in svs]
                     except ValueError:
                         return
-                    commit(section, key, ", ".join(parts))
+                    commit(key, ", ".join(parts))
                 def build_color_edit(_var):
                     return color_on_edit
                 for i, v in enumerate(vals):
-                    sp, sv = make_spin(holder, "f2", 0.0, 1.0, 0.05, v, build_color_edit)
+                    sp, sv = make_spin(holder, kind="f2", lo=lo, hi=hi, step=step,
+                                       initial=v, build_edit=build_color_edit)
                     sp.pack(side="left", padx=(0 if i == 0 else 4, 0))
                     stringvars.append(sv)
                 default_parts = [float(x.strip())
@@ -1158,13 +1213,12 @@ class App:
                 reset_actions.append(reset_color)
 
             else:
-                lo, hi, step = spec[4], spec[5], spec[6]
                 initial = float(_cfg[section][key])
                 fmt = FMT[kind]
-                def build_edit(var, section=section, key=key, fmt=fmt):
+                def build_edit(var, key=key, fmt=fmt):
                     def on_edit():
                         try:
-                            commit(section, key, fmt % float(var.get()))
+                            commit(key, fmt % float(var.get()))
                         except ValueError:
                             return
                     return on_edit
@@ -1175,9 +1229,8 @@ class App:
                     lambda v=var, fmt=fmt, d=default_str: v.set(fmt % float(d)))
 
         btns = tk.Frame(frame)
-        btns.grid(row=len(FIELDS), column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        tk.Button(btns, text="Defaults",
-                  command=lambda: [a() for a in reset_actions]).pack(side="left", padx=4)
+        btns.grid(row=len(CIRCLE_FIELDS), column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        tk.Button(btns, text="Defaults", command=reset_all).pack(side="left", padx=4)
         tk.Button(btns, text="Close", command=lambda: on_close()).pack(side="right", padx=4)
 
         def on_close():
@@ -1186,21 +1239,6 @@ class App:
             self._settings_win = None
 
         win.protocol("WM_DELETE_WINDOW", on_close)
-
-    def _apply_live(self):
-        resized = apply_circle_settings_from_cfg()
-        self.mouse.invalidate_caches()
-        if resized:
-            if self._reconfig_job is not None:
-                try:
-                    self.root.after_cancel(self._reconfig_job)
-                except Exception:
-                    pass
-            self._reconfig_job = self.root.after(200, self._do_reconfig)
-
-    def _do_reconfig(self):
-        self._reconfig_job = None
-        self.mouse.request_reconfigure()
 
     def _tray_quit(self, _icon, _item):
         self.root.after(0, self.quit)
