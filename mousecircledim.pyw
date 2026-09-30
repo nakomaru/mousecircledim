@@ -722,6 +722,7 @@ class MouseCircle:
              "x": x, "y": y, "window": w, "last_frame": 0}
         self._show_ripple_frame(r, 0, _ripple_frame_count())
         w.show(True)
+        w.bring_to_top()
         self.ripples.append(r)
 
     def _poll_buttons(self, x, y):
