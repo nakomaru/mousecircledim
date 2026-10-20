@@ -1,11 +1,11 @@
 """MouseCircleDim: cursor highlighter + global screen dimmer in one tray app.
 
-Combines MouseCircle (click-through cursor ring with click ripples) and
-VirtualDim (Magnification-API fullscreen color scaling). Single tray icon
+Combines MouseCircle (click-through cursor ring with click ripples) and a
+dimmer that scales each display's hardware gamma ramp. Single tray icon
 exposes dim levels, a mouse-circle toggle, and quit.
 """
 
-# --- venv bootstrap -------------------------------------------------------
+# venv bootstrap
 import os
 import sys
 from pathlib import Path
@@ -41,7 +41,7 @@ def _bootstrap():
 
 _bootstrap()
 
-# --- real imports ---------------------------------------------------------
+# real imports
 import configparser
 import ctypes
 import subprocess
@@ -49,7 +49,7 @@ import threading
 import time
 import tkinter as tk
 from ctypes import (
-    POINTER, Structure, WINFUNCTYPE, byref, c_float, c_int, c_ubyte, c_void_p, wintypes,
+    POINTER, Structure, WINFUNCTYPE, byref, c_int, c_ubyte, c_void_p, wintypes,
 )
 
 import win32api
@@ -63,7 +63,7 @@ gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
 wtsapi32 = ctypes.windll.wtsapi32
 
-# --- DPI awareness (must run before Magnification init) -------------------
+# DPI awareness
 try:
     user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
     user32.SetProcessDpiAwarenessContext.restype = c_int
@@ -74,10 +74,8 @@ except (AttributeError, OSError):
     except Exception:
         user32.SetProcessDPIAware()
 
-magnification = ctypes.windll.Magnification
 
-
-# --- Win32 constants ------------------------------------------------------
+# Win32 constants
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
@@ -96,7 +94,9 @@ SWP_NOACTIVATE = 0x0010
 SWP_NOZORDER = 0x0004
 SWP_NOREDRAW = 0x0008
 WM_DESTROY = 0x0002
+WM_DISPLAYCHANGE = 0x007E
 WM_WTSSESSION_CHANGE = 0x02B1
+DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x00000001
 WTS_SESSION_LOCK = 0x7
 WTS_SESSION_UNLOCK = 0x8
 NOTIFY_FOR_THIS_SESSION = 0
@@ -108,7 +108,7 @@ WM_USER = 0x0400
 WM_APP_EXIT = WM_USER + 1
 
 
-# --- ctypes structs -------------------------------------------------------
+# ctypes structs
 class BITMAPINFOHEADER(Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
@@ -157,8 +157,12 @@ class WNDCLASS(Structure):
     ]
 
 
-class MAGCOLOREFFECT(Structure):
-    _fields_ = [("transform", (c_float * 5) * 5)]
+class DISPLAY_DEVICEW(Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("DeviceName", wintypes.WCHAR * 32),
+        ("DeviceString", wintypes.WCHAR * 128), ("StateFlags", wintypes.DWORD),
+        ("DeviceID", wintypes.WCHAR * 128), ("DeviceKey", wintypes.WCHAR * 128),
+    ]
 
 
 WNDPROC = WINFUNCTYPE(c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -195,14 +199,17 @@ gdi32.DeleteDC.argtypes = [wintypes.HDC]
 gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 wtsapi32.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWORD]
 wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wintypes.HWND]
+user32.EnumDisplayDevicesW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, POINTER(DISPLAY_DEVICEW), wintypes.DWORD,
+]
+user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+gdi32.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, c_void_p]
+gdi32.CreateDCW.restype = wintypes.HDC
+gdi32.SetDeviceGammaRamp.argtypes = [wintypes.HDC, c_void_p]
+gdi32.SetDeviceGammaRamp.restype = wintypes.BOOL
 
-magnification.MagInitialize.restype = wintypes.BOOL
-magnification.MagUninitialize.restype = wintypes.BOOL
-magnification.MagSetFullscreenColorEffect.argtypes = [POINTER(MAGCOLOREFFECT)]
-magnification.MagSetFullscreenColorEffect.restype = wintypes.BOOL
 
-
-# === USER SETTINGS ========================================================
+# USER SETTINGS
 # Defaults; overridden by INI at INI_PATH (same folder as this script).
 INI_PATH = Path(__file__).resolve().parent / "mousecircledim.ini"
 
@@ -339,7 +346,7 @@ if not INI_PATH.exists():
     _save_ini()
 
 
-# === DERIVED ==============================================================
+# DERIVED
 def _u8(x):
     return max(0, min(255, int(round(x * 255))))
 
@@ -416,7 +423,7 @@ except ValueError as e:
     load_circle_settings()
 
 
-# --- icons ----------------------------------------------------------------
+# icons
 def make_tray_icon(size=64):
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     pad = 4
@@ -440,7 +447,7 @@ def make_tray_icon(size=64):
     return img
 
 
-# --- ring drawing ---------------------------------------------------------
+# ring drawing
 def aa_ring(img, cx, cy, radius, thickness, rgb, alpha_center, alpha_edge,
             halo_rgb=None, halo_thickness=0,
             halo_alpha_inner=0, halo_alpha_outer=0):
@@ -491,7 +498,7 @@ def premultiply_bgra(img):
     return Image.merge("RGBA", (b, g, r, a)).tobytes("raw", "RGBA")
 
 
-# --- layered window -------------------------------------------------------
+# layered window
 _windows_by_hwnd = {}
 
 
@@ -513,6 +520,7 @@ class LayeredWindow:
         self.size = size
         self.hinst = kernel32.GetModuleHandleW(None)
         self.on_session_change = None
+        self.on_display_change = None
         self._session_notify = session_notify
         if not LayeredWindow._class_registered:
             wc = WNDCLASS()
@@ -558,6 +566,9 @@ class LayeredWindow:
     def _handle_msg(self, msg, wparam, lparam):
         if msg == WM_WTSSESSION_CHANGE and self.on_session_change:
             self.on_session_change(int(wparam))
+            return 0
+        if msg == WM_DISPLAYCHANGE and self.on_display_change:
+            self.on_display_change()
             return 0
         if msg == WM_APP_EXIT:
             user32.PostQuitMessage(0)
@@ -618,7 +629,7 @@ class LayeredWindow:
             pass
 
 
-# --- mouse-circle engine (runs in its own thread) -------------------------
+# mouse-circle engine (runs in its own thread)
 class MouseCircle:
     """Owns every layered window and all render state. Runs on its own thread;
     other threads only flip flags (enabled, request_settings_reload, post_exit)."""
@@ -627,6 +638,9 @@ class MouseCircle:
         self.running = True
         self.enabled = CIRCLE_ENABLED
         self.visible = True  # session state
+        # Called on the mouse-circle thread after a display mode change,
+        # which resets gamma ramps.
+        self.on_display_change = None
         self.cursor_window = None
         self.ripples = []
         self._ripple_pool = []
@@ -685,11 +699,16 @@ class MouseCircle:
         self.cursor_window = LayeredWindow(
             CURSOR_WINDOW_SIZE, session_notify=True, visible=self._cursor_wanted())
         self.cursor_window.on_session_change = self._on_session_change
+        self.cursor_window.on_display_change = self._on_display_change
         self._cursor_shown = self._cursor_wanted()
         self.cursor_window.bring_to_top()
         old.destroy()
 
-    # --- ripple windows ---
+    def _on_display_change(self):
+        if self.on_display_change:
+            self.on_display_change()
+
+    # ripple windows
     def _acquire_ripple_window(self):
         while self._ripple_pool:
             w = self._ripple_pool.pop()
@@ -746,7 +765,7 @@ class MouseCircle:
                 pressed_color = color
         return pressed_color
 
-    # --- tile building + caches ---
+    # tile building + caches
     def _build_cursor_bytes(self, color):
         size = self.cursor_window.size
         center = size // 2
@@ -829,7 +848,7 @@ class MouseCircle:
             job()
             self._max_build_s = max(self._max_build_s, time.monotonic() - start)
 
-    # --- per-frame rendering ---
+    # per-frame rendering
     def _show_ripple_frame(self, r, frame_idx, frame_count):
         w = r["window"]
         center = w.size // 2
@@ -880,6 +899,7 @@ class MouseCircle:
     def run(self):
         self.cursor_window = LayeredWindow(CURSOR_WINDOW_SIZE, session_notify=True)
         self.cursor_window.on_session_change = self._on_session_change
+        self.cursor_window.on_display_change = self._on_display_change
         self._cursor_shown = True
         self.state = {
             win32con.VK_LBUTTON: win32api.GetKeyState(win32con.VK_LBUTTON),
@@ -938,20 +958,42 @@ class MouseCircle:
             self.cursor_window.destroy()
 
 
-# --- dimmer ---------------------------------------------------------------
-def _scale_matrix(s):
-    m = MAGCOLOREFFECT()
-    m.transform[0][0] = s
-    m.transform[1][1] = s
-    m.transform[2][2] = s
-    m.transform[3][3] = 1.0
-    m.transform[4][4] = 1.0
-    return m
+# dimmer
+def _desktop_display_names():
+    names = []
+    dd = DISPLAY_DEVICEW()
+    dd.cb = ctypes.sizeof(dd)
+    i = 0
+    while user32.EnumDisplayDevicesW(None, i, byref(dd), 0):
+        if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP:
+            names.append(dd.DeviceName)
+        i += 1
+    return names
 
 
-def mag_set_scale(s):
-    m = _scale_matrix(max(0.0, min(1.0, s)))
-    return bool(magnification.MagSetFullscreenColorEffect(byref(m)))
+def gamma_set_scale(s):
+    """Scales every display's hardware gamma ramp by s; False if any display
+    refused it.
+
+    The ramp is applied at scan-out, after composition, so the dim covers the
+    cursor too and leaves fullscreen flip and VRR alone. The Magnification
+    API's full-screen color effect, which spares the cursor, keeps G-SYNC from
+    engaging. Windows refuses ramps this far from identity unless
+    HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM has
+    GdiIcmGammaRange = 256."""
+    s = max(0.0, min(1.0, s))
+    ramp = (wintypes.WORD * 768)()
+    for i in range(256):
+        ramp[i] = ramp[256 + i] = ramp[512 + i] = min(65535, round(i * 257 * s))
+    ok = True
+    for name in _desktop_display_names():
+        hdc = gdi32.CreateDCW(name, None, None, None)
+        if not hdc:
+            ok = False
+            continue
+        ok = bool(gdi32.SetDeviceGammaRamp(hdc, byref(ramp))) and ok
+        gdi32.DeleteDC(hdc)
+    return ok
 
 
 class App:
@@ -962,15 +1004,16 @@ class App:
         self._current = 0.0
         self._save_job = None
         self._settings_win = None
+        self._gamma_refused_noted = False
 
         self.root = tk.Tk()
         self.root.withdraw()
 
-        if not magnification.MagInitialize():
-            raise RuntimeError("MagInitialize failed")
-        mag_set_scale(1.0)
+        # Clears a ramp left dimmed by a previous run that ended without quitting.
+        gamma_set_scale(1.0)
 
         self.mouse = MouseCircle()
+        self.mouse.on_display_change = lambda: self.root.after(0, lambda: self._apply(self._current))
         self.mouse_thread = threading.Thread(target=self.mouse.run, daemon=True)
         self.mouse_thread.start()
         self.mouse._ready.wait(timeout=5)
@@ -1021,8 +1064,16 @@ class App:
 
     def _apply(self, a):
         self._current = a
+        if gamma_set_scale(1.0 - a) or self._gamma_refused_noted:
+            return
+        self._gamma_refused_noted = True
         try:
-            mag_set_scale(1.0 - a)
+            self.tray.notify(
+                "Windows refused the dimmed gamma ramp. Set GdiIcmGammaRange = 256 "
+                "(REG_DWORD) under HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM "
+                "and restart Windows.",
+                "MouseCircleDim",
+            )
         except Exception:
             pass
 
@@ -1254,8 +1305,7 @@ class App:
         except Exception:
             pass
         try:
-            mag_set_scale(1.0)
-            magnification.MagUninitialize()
+            gamma_set_scale(1.0)
         except Exception:
             pass
         try:
