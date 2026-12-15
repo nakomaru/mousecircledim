@@ -41,20 +41,38 @@ def _bootstrap():
 
 _bootstrap()
 
+
+def _setup_log():
+    """pythonw gives no stderr (sys.stderr is None), so every
+    sys.stderr.write would raise inside the except blocks meant to report
+    errors, which can end the mouse-circle thread. Send it to a small log
+    file next to the script instead."""
+    if sys.stderr is not None:
+        return
+    path = Path(__file__).resolve().parent / "mousecircledim.log"
+    try:
+        mode = "w" if path.exists() and path.stat().st_size > 256 * 1024 else "a"
+        sys.stderr = open(path, mode, encoding="utf-8", buffering=1)
+    except OSError:
+        sys.stderr = open(os.devnull, "w")
+
+
+_setup_log()
+
 # real imports
 import configparser
 import ctypes
-import subprocess
 import threading
 import time
 import tkinter as tk
+import winreg
+from tkinter import font as tkfont, messagebox
 from ctypes import (
     POINTER, Structure, WINFUNCTYPE, byref, c_int, c_ubyte, c_void_p, wintypes,
 )
 
 import win32api
 import win32con
-import win32ts
 from PIL import Image, ImageChops, ImageDraw, ImageTk
 import pystray
 
@@ -106,6 +124,21 @@ PM_REMOVE = 0x0001
 WM_QUIT = 0x0012
 WM_USER = 0x0400
 WM_APP_EXIT = WM_USER + 1
+# Posted by other threads only to wake the mouse-circle thread from its wait.
+WM_APP_WAKE = WM_USER + 2
+WM_INPUT = 0x00FF
+WM_POWERBROADCAST = 0x0218
+WM_DEVICECHANGE = 0x0219
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013
+DBT_DEVNODES_CHANGED = 0x0007
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
+RIDEV_REMOVE = 0x00000001
+RIDEV_INPUTSINK = 0x00000100
+QS_ALLINPUT = 0x04FF  # includes QS_RAWINPUT
+MWMO_INPUTAVAILABLE = 0x0004
+INFINITE = 0xFFFFFFFF
 
 
 # ctypes structs
@@ -165,6 +198,32 @@ class DISPLAY_DEVICEW(Structure):
     ]
 
 
+class GUID(Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD), ("Data4", c_ubyte * 8),
+    ]
+
+
+class POWERBROADCAST_SETTING(Structure):
+    _fields_ = [("PowerSetting", GUID), ("DataLength", wintypes.DWORD),
+                ("Data", wintypes.DWORD)]
+
+
+class RAWINPUTDEVICE(Structure):
+    _fields_ = [
+        ("usUsagePage", wintypes.USHORT), ("usUsage", wintypes.USHORT),
+        ("dwFlags", wintypes.DWORD), ("hwndTarget", wintypes.HWND),
+    ]
+
+
+# Monitor on / off / dimmed, sent when the display powers down or wakes.
+GUID_CONSOLE_DISPLAY_STATE = GUID(
+    0x6FE69556, 0x704A, 0x47A0,
+    (c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47))
+DISPLAY_STATE_ON = 1
+
+
 WNDPROC = WINFUNCTYPE(c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
 user32.DefWindowProcW.restype = c_void_p
@@ -207,6 +266,19 @@ gdi32.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR
 gdi32.CreateDCW.restype = wintypes.HDC
 gdi32.SetDeviceGammaRamp.argtypes = [wintypes.HDC, c_void_p]
 gdi32.SetDeviceGammaRamp.restype = wintypes.BOOL
+gdi32.GetDeviceGammaRamp.argtypes = [wintypes.HDC, c_void_p]
+gdi32.GetDeviceGammaRamp.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.RegisterPowerSettingNotification.argtypes = [
+    wintypes.HANDLE, POINTER(GUID), wintypes.DWORD]
+user32.RegisterPowerSettingNotification.restype = c_void_p
+user32.UnregisterPowerSettingNotification.argtypes = [c_void_p]
+user32.RegisterRawInputDevices.argtypes = [
+    POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+user32.RegisterRawInputDevices.restype = wintypes.BOOL
+user32.MsgWaitForMultipleObjectsEx.argtypes = [
+    wintypes.DWORD, c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+user32.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
 
 
 # USER SETTINGS
@@ -240,6 +312,9 @@ _DEFAULTS = {
         "LEVELS": "90, 85, 80, 70, 60, 50, 40, 30, 20, 10, 0",
         "LAST_LEVEL": "0",
         "LAST_NONZERO": "30",
+        # Seconds to wait at launch before fading back to LAST_LEVEL, so a
+        # level set too dark can still be cancelled. 0 applies it at once.
+        "STARTUP_DELAY": "5",
     },
 }
 
@@ -253,6 +328,24 @@ MAX_RING_EXTENT = 512
 # rendered on demand.
 RIPPLE_CACHE_BUDGET = 64 * 1024 * 1024
 RIPPLE_POOL_MAX = 8
+# Ripple frames are cropped to the ring at that frame, with the side rounded
+# up to a multiple of this (plus 1, to stay odd), so a few shared scratch
+# DIBs cover every frame size.
+RIPPLE_SIZE_STEP = 8
+# With nothing moving for this long, the mouse-circle thread stops polling at
+# TARGET_FPS and sleeps until raw mouse input (or IDLE_POLL_INTERVAL, which
+# catches pen, touch and programmatic cursor moves) wakes it.
+IDLE_AFTER = 0.5
+IDLE_POLL_INTERVAL = 0.1
+# Gamma: displays are checked this often while dimmed, and a display event
+# (monitor wake, resume, unlock, mode change) reapplies the ramp at each of
+# these offsets, since drivers can reset it a few seconds after the event.
+GAMMA_WATCH_MS = 2000
+GAMMA_REAPPLY_OFFSETS_MS = (0, 1000, 3000, 8000)
+STARTUP_DELAY_MAX = 60
+ICM_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM"
+GAMMA_RANGE_VALUE = "GdiIcmGammaRange"
+GAMMA_RANGE_WANTED = 256
 
 # Editable [circle] settings: (key, label, kind, min, max, step), kind one of
 # "int" | "f1" | "f2" | "bool" | "color". Each is loaded into a module global
@@ -331,6 +424,10 @@ CIRCLE_ENABLED = _cfg["circle"].getboolean("ENABLED")
 LEVELS = _int_list(_cfg["dim"]["LEVELS"])
 INITIAL_LEVEL = _cfg["dim"].getint("LAST_LEVEL")
 INITIAL_NONZERO = _cfg["dim"].getint("LAST_NONZERO")
+try:
+    STARTUP_DELAY = _clamp(_cfg["dim"].getint("STARTUP_DELAY"), 0, STARTUP_DELAY_MAX)
+except ValueError:
+    STARTUP_DELAY = int(_DEFAULTS["dim"]["STARTUP_DELAY"])
 
 
 def _save_ini():
@@ -375,6 +472,23 @@ def _window_size(radius, thickness):
 
 def _ripple_frame_count():
     return max(1, int(round(RIPPLE_DURATION * TARGET_FPS)))
+
+
+def _ripple_progress(frame_idx, frame_count):
+    """(radius, fade) of a ripple at a frame: the ring eases in from
+    RIPPLE_RADIUS toward the cursor while it fades out."""
+    t = frame_idx / frame_count
+    progress = 1 - (1 - (t - 1) ** 2) ** 0.5
+    return int(RIPPLE_RADIUS * progress), max(0.0, 1.0 - t)
+
+
+def _ripple_frame_size(radius):
+    # radius + 1: aa_ring's tile has 2 px of margin to PADDING's 1, and the
+    # tile must fit inside the frame to land on the same pixel grid as a
+    # full-size frame would.
+    s = _window_size(radius + 1, RIPPLE_THICKNESS)
+    s = -(-s // RIPPLE_SIZE_STEP) * RIPPLE_SIZE_STEP + 1
+    return min(s, RIPPLE_WINDOW_SIZE)
 
 
 _IDLE_RGB = _LEFT_RGB = _RIGHT_RGB = _MIDDLE_RGB = (0, 0, 0)
@@ -506,22 +620,90 @@ _windows_by_hwnd = {}
 def _shared_wnd_proc(hwnd, msg, wparam, lparam):
     w = _windows_by_hwnd.get(int(hwnd))
     if w is not None:
-        r = w._handle_msg(msg, wparam, lparam)
+        try:
+            r = w._handle_msg(msg, wparam, lparam)
+        except Exception as e:
+            sys.stderr.write(f"window message {msg:#x} failed: {e}\n")
+            r = None
         if r is not None:
             return r
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam) or 0
+
+
+def _new_dib(size):
+    """(mem_dc, hbitmap, old_obj, bits_ptr) for a top-down 32bpp size x size DIB."""
+    bi = BITMAPINFO()
+    bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bi.bmiHeader.biWidth = size
+    bi.bmiHeader.biHeight = -size
+    bi.bmiHeader.biPlanes = 1
+    bi.bmiHeader.biBitCount = 32
+    bi.bmiHeader.biCompression = BI_RGB
+    bits_ptr = c_void_p()
+    screen_dc = user32.GetDC(None)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    hbitmap = gdi32.CreateDIBSection(
+        screen_dc, byref(bi), DIB_RGB_COLORS, byref(bits_ptr), None, 0,
+    )
+    user32.ReleaseDC(None, screen_dc)
+    if not mem_dc or not hbitmap:
+        if hbitmap:
+            gdi32.DeleteObject(hbitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        raise ctypes.WinError()
+    old_obj = gdi32.SelectObject(mem_dc, hbitmap)
+    return mem_dc, hbitmap, old_obj, bits_ptr
+
+
+def _free_dib(dib):
+    mem_dc, hbitmap, old_obj, _bits = dib
+    gdi32.SelectObject(mem_dc, old_obj)
+    gdi32.DeleteObject(hbitmap)
+    gdi32.DeleteDC(mem_dc)
+
+
+# Scratch DIBs keyed by side length, shared by every ripple window.
+# UpdateLayeredWindow copies the pixels into the window's own surface, so one
+# source DIB per size can serve all windows. Used only on the mouse-circle
+# thread.
+_scratch_dibs = {}
+
+
+def _scratch_dib(size):
+    dib = _scratch_dibs.get(size)
+    if dib is None:
+        dib = _scratch_dibs[size] = _new_dib(size)
+    return dib
+
+
+def _free_scratch_dibs():
+    for dib in _scratch_dibs.values():
+        try:
+            _free_dib(dib)
+        except Exception:
+            pass
+    _scratch_dibs.clear()
 
 
 class LayeredWindow:
     CLASS_NAME = "MouseCircleLayered"
     _class_registered = False
 
-    def __init__(self, size, session_notify=False, visible=True):
+    def __init__(self, size, session_notify=False, visible=True, own_dib=True):
+        """own_dib=False leaves the window without pixels of its own; every
+        update_at must then pass a size, drawn through a shared scratch DIB."""
         self.size = size
         self.hinst = kernel32.GetModuleHandleW(None)
         self.on_session_change = None
         self.on_display_change = None
         self._session_notify = session_notify
+        self._power_notify = None
+        self._dib = None
+        self._pt_dst = POINT(0, 0)
+        self._pt_src = POINT(0, 0)
+        self._sz = SIZE(size, size)
+        self._blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
         if not LayeredWindow._class_registered:
             wc = WNDCLASS()
             wc.style = 0
@@ -540,35 +722,39 @@ class LayeredWindow:
         if not self.hwnd:
             raise ctypes.WinError()
         _windows_by_hwnd[int(self.hwnd)] = self
-        self._create_dib()
+        if own_dib:
+            self._dib = _new_dib(size)
         if session_notify:
             wtsapi32.WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION)
+            self._power_notify = user32.RegisterPowerSettingNotification(
+                self.hwnd, byref(GUID_CONSOLE_DISPLAY_STATE), DEVICE_NOTIFY_WINDOW_HANDLE)
         if visible:
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
 
-    def _create_dib(self):
-        bi = BITMAPINFO()
-        bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bi.bmiHeader.biWidth = self.size
-        bi.bmiHeader.biHeight = -self.size
-        bi.bmiHeader.biPlanes = 1
-        bi.bmiHeader.biBitCount = 32
-        bi.bmiHeader.biCompression = BI_RGB
-        self.bits_ptr = c_void_p()
-        screen_dc = user32.GetDC(None)
-        self.mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-        self.hbitmap = gdi32.CreateDIBSection(
-            screen_dc, byref(bi), DIB_RGB_COLORS, byref(self.bits_ptr), None, 0,
-        )
-        user32.ReleaseDC(None, screen_dc)
-        self.old_obj = gdi32.SelectObject(self.mem_dc, self.hbitmap)
+    def _display_event(self, reason):
+        if self.on_display_change:
+            self.on_display_change(reason)
 
     def _handle_msg(self, msg, wparam, lparam):
         if msg == WM_WTSSESSION_CHANGE and self.on_session_change:
             self.on_session_change(int(wparam))
             return 0
-        if msg == WM_DISPLAYCHANGE and self.on_display_change:
-            self.on_display_change()
+        if msg == WM_DISPLAYCHANGE:
+            self._display_event("display mode change")
+            return 0
+        if msg == WM_POWERBROADCAST:
+            if wparam == PBT_POWERSETTINGCHANGE and lparam:
+                s = ctypes.cast(c_void_p(lparam), POINTER(POWERBROADCAST_SETTING)).contents
+                if (bytes(s.PowerSetting) == bytes(GUID_CONSOLE_DISPLAY_STATE)
+                        and s.Data == DISPLAY_STATE_ON):
+                    self._display_event("monitor on")
+            elif wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                self._display_event("resume")
+            return 1
+        if msg == WM_DEVICECHANGE and wparam == DBT_DEVNODES_CHANGED:
+            self._display_event("device change")
+            return 1
+        if msg == WM_APP_WAKE:
             return 0
         if msg == WM_APP_EXIT:
             user32.PostQuitMessage(0)
@@ -578,18 +764,24 @@ class LayeredWindow:
             return 0
         return None
 
-    def update_at(self, top_left_x, top_left_y, rgba_bytes):
-        ctypes.memmove(self.bits_ptr, rgba_bytes, len(rgba_bytes))
-        pt_dst = POINT(top_left_x, top_left_y)
-        sz = SIZE(self.size, self.size)
-        pt_src = POINT(0, 0)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-        screen_dc = user32.GetDC(None)
+    def update_at(self, top_left_x, top_left_y, rgba_bytes, size=None):
+        """Show premultiplied BGRA pixels. size=None uses the window's own
+        DIB; any other size goes through a shared scratch DIB and resizes
+        the window to it."""
+        if size is None:
+            size = self.size
+            mem_dc, _h, _o, bits = self._dib
+        else:
+            mem_dc, _h, _o, bits = _scratch_dib(size)
+        ctypes.memmove(bits, rgba_bytes, size * size * 4)
+        self._pt_dst.x = top_left_x
+        self._pt_dst.y = top_left_y
+        self._sz.cx = self._sz.cy = size
+        # hdcDst NULL: the screen's default palette, same as GetDC(None) here.
         user32.UpdateLayeredWindow(
-            self.hwnd, screen_dc, byref(pt_dst), byref(sz),
-            self.mem_dc, byref(pt_src), 0, byref(blend), ULW_ALPHA,
+            self.hwnd, None, byref(self._pt_dst), byref(self._sz),
+            mem_dc, byref(self._pt_src), 0, byref(self._blend), ULW_ALPHA,
         )
-        user32.ReleaseDC(None, screen_dc)
 
     def update_at_cursor(self, cursor_x, cursor_y, rgba_bytes):
         self.update_at(cursor_x - self.size // 2, cursor_y - self.size // 2, rgba_bytes)
@@ -612,8 +804,11 @@ class LayeredWindow:
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
 
+    def post(self, msg):
+        user32.PostMessageW(self.hwnd, msg, 0, 0)
+
     def post_exit(self):
-        user32.PostMessageW(self.hwnd, WM_APP_EXIT, 0, 0)
+        self.post(WM_APP_EXIT)
 
     def destroy(self):
         try:
@@ -621,9 +816,12 @@ class LayeredWindow:
             if self._session_notify:
                 wtsapi32.WTSUnRegisterSessionNotification(self.hwnd)
                 self._session_notify = False
-            gdi32.SelectObject(self.mem_dc, self.old_obj)
-            gdi32.DeleteObject(self.hbitmap)
-            gdi32.DeleteDC(self.mem_dc)
+            if self._power_notify:
+                user32.UnregisterPowerSettingNotification(self._power_notify)
+                self._power_notify = None
+            if self._dib is not None:
+                _free_dib(self._dib)
+                self._dib = None
             user32.DestroyWindow(self.hwnd)
         except Exception:
             pass
@@ -632,14 +830,16 @@ class LayeredWindow:
 # mouse-circle engine (runs in its own thread)
 class MouseCircle:
     """Owns every layered window and all render state. Runs on its own thread;
-    other threads only flip flags (enabled, request_settings_reload, post_exit)."""
+    other threads only flip flags (enabled, request_settings_reload, post_exit)
+    and post WM_APP_WAKE so a sleeping loop sees them."""
 
     def __init__(self):
         self.running = True
         self.enabled = CIRCLE_ENABLED
         self.visible = True  # session state
-        # Called on the mouse-circle thread after a display mode change,
-        # which resets gamma ramps.
+        # Called on the mouse-circle thread with a short reason after a
+        # display event (mode change, monitor on, resume, unlock, device
+        # change); any of them can reset gamma ramps.
         self.on_display_change = None
         self.cursor_window = None
         self.ripples = []
@@ -655,12 +855,21 @@ class MouseCircle:
         self._last_color = None
         self._cursor_drawn = False
         self._cursor_shown = False
+        self._raw_input_on = False
+        self._raw_input_failed = False
+
+    def _wake(self):
+        w = self.cursor_window
+        if w is not None:
+            w.post(WM_APP_WAKE)
 
     def request_settings_reload(self):
         self._settings_pending = True
+        self._wake()
 
     def set_enabled(self, value):
         self.enabled = bool(value)
+        self._wake()
 
     def _cursor_wanted(self):
         return self.enabled and self.visible and RING_ENABLED
@@ -670,6 +879,8 @@ class MouseCircle:
             self.visible = False
         elif code == WTS_SESSION_UNLOCK:
             self.visible = True
+            # The color calibration loader runs at unlock and can reset ramps.
+            self._on_display_change("unlock")
 
     def _clear_caches(self):
         self._cursor_tile_cache.clear()
@@ -695,6 +906,8 @@ class MouseCircle:
         self._prewarm = self._prewarm_jobs()
 
     def _recreate_cursor_window(self):
+        # Raw input is registered to the old window; drop it first.
+        self._set_raw_input(False)
         old = self.cursor_window
         self.cursor_window = LayeredWindow(
             CURSOR_WINDOW_SIZE, session_notify=True, visible=self._cursor_wanted())
@@ -704,21 +917,50 @@ class MouseCircle:
         self.cursor_window.bring_to_top()
         old.destroy()
 
-    def _on_display_change(self):
+    def _on_display_change(self, reason):
         if self.on_display_change:
-            self.on_display_change()
+            self.on_display_change(reason)
+
+    # idle wait
+    def _set_raw_input(self, on):
+        """Turns the background raw-mouse-input sink on or off. Returns True
+        when it is on, so the loop may sleep until the mouse moves. It stays
+        off while the ring is being drawn, so a 1000 Hz mouse doesn't flood
+        the thread with WM_INPUT messages."""
+        if on == self._raw_input_on:
+            return on
+        if on and self._raw_input_failed:
+            return False
+        rid = RAWINPUTDEVICE(
+            0x01, 0x02,  # generic desktop page, mouse
+            RIDEV_INPUTSINK if on else RIDEV_REMOVE,
+            self.cursor_window.hwnd if on else None,
+        )
+        if user32.RegisterRawInputDevices(byref(rid), 1, ctypes.sizeof(rid)):
+            self._raw_input_on = on
+        elif on:
+            # Fall back to polling at TARGET_FPS, as before.
+            self._raw_input_failed = True
+            sys.stderr.write(f"raw input unavailable: {ctypes.WinError()}\n")
+        else:
+            self._raw_input_on = False
+        return self._raw_input_on
+
+    @staticmethod
+    def _wait(timeout_s=None):
+        """Sleep until a message (raw input, wake, session, display) arrives
+        or timeout_s passes; None waits for a message only."""
+        ms = INFINITE if timeout_s is None else max(0, int(timeout_s * 1000))
+        user32.MsgWaitForMultipleObjectsEx(0, None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
 
     # ripple windows
     def _acquire_ripple_window(self):
-        while self._ripple_pool:
-            w = self._ripple_pool.pop()
-            if w.size == RIPPLE_WINDOW_SIZE:
-                return w
-            w.destroy()
-        return LayeredWindow(RIPPLE_WINDOW_SIZE, visible=False)
+        if self._ripple_pool:
+            return self._ripple_pool.pop()
+        return LayeredWindow(1, visible=False, own_dib=False)
 
     def _release_ripple_window(self, w):
-        if w.size == RIPPLE_WINDOW_SIZE and len(self._ripple_pool) < RIPPLE_POOL_MAX:
+        if len(self._ripple_pool) < RIPPLE_POOL_MAX:
             w.show(False)
             self._ripple_pool.append(w)
         else:
@@ -789,11 +1031,12 @@ class MouseCircle:
             self._cursor_tile_cache[color] = cached
         return cached
 
-    def _build_ripple_frame(self, color, size, frame_idx, frame_count):
-        t = frame_idx / frame_count
-        progress = 1 - (1 - (t - 1) ** 2) ** 0.5
-        radius = int(RIPPLE_RADIUS * progress)
-        fade = max(0.0, 1.0 - t)
+    def _build_ripple_frame(self, color, frame_idx, frame_count):
+        """(size, bytes): the frame cropped to its ring, not the full
+        RIPPLE_WINDOW_SIZE square, since the ring is small for most of the
+        animation. Cuts the default cache from ~43 MB to ~5 MB."""
+        radius, fade = _ripple_progress(frame_idx, frame_count)
+        size = _ripple_frame_size(radius)
         center = size // 2
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         halo_rgb = (tuple(int(c * HALO_COLOR_SCALE) for c in color)
@@ -806,33 +1049,38 @@ class MouseCircle:
             halo_alpha_inner=int(_HALO_ALPHA_INNER_U8 * fade),
             halo_alpha_outer=int(_HALO_ALPHA_OUTER_U8 * fade),
         )
-        return premultiply_bgra(img)
+        return size, premultiply_bgra(img)
 
-    def _ripple_frame_bytes(self, color, size, frame_idx, frame_count):
+    def _ripple_frame(self, color, frame_idx, frame_count):
         # frame_count is fixed between settings reloads, which clear the cache.
-        key = (color, size, frame_idx)
-        b = self._ripple_frame_cache.get(key)
-        if b is None:
-            b = self._build_ripple_frame(color, size, frame_idx, frame_count)
-            if self._ripple_cache_bytes + len(b) <= RIPPLE_CACHE_BUDGET:
-                self._ripple_frame_cache[key] = b
-                self._ripple_cache_bytes += len(b)
-        return b
+        key = (color, frame_idx)
+        f = self._ripple_frame_cache.get(key)
+        if f is None:
+            f = self._build_ripple_frame(color, frame_idx, frame_count)
+            n = len(f[1])
+            if self._ripple_cache_bytes + n <= RIPPLE_CACHE_BUDGET:
+                self._ripple_frame_cache[key] = f
+                self._ripple_cache_bytes += n
+        return f
+
+    def cache_bytes(self):
+        """Bytes held by cached cursor tiles and ripple frames."""
+        return (self._ripple_cache_bytes
+                + sum(len(b) for b in self._cursor_tile_cache.values()))
 
     def _prewarm_jobs(self):
         for color in (_IDLE_RGB, _LEFT_RGB, _RIGHT_RGB, _MIDDLE_RGB):
             yield lambda color=color: self._cursor_bytes(color)
         if not RIPPLE_ENABLED:
             return
-        size = RIPPLE_WINDOW_SIZE
-        frame_bytes = size * size * 4
         frame_count = _ripple_frame_count()
         for color in (_LEFT_RGB, _RIGHT_RGB, _MIDDLE_RGB):
             for i in range(frame_count):
-                if self._ripple_cache_bytes + frame_bytes > RIPPLE_CACHE_BUDGET:
+                size = _ripple_frame_size(_ripple_progress(i, frame_count)[0])
+                if self._ripple_cache_bytes + size * size * 4 > RIPPLE_CACHE_BUDGET:
                     return
-                yield lambda color=color, i=i: self._ripple_frame_bytes(
-                    color, size, i, frame_count)
+                yield lambda color=color, i=i: self._ripple_frame(
+                    color, i, frame_count)
 
     def _run_prewarm(self, deadline):
         """Build cached tiles while the time left before deadline exceeds the
@@ -850,12 +1098,9 @@ class MouseCircle:
 
     # per-frame rendering
     def _show_ripple_frame(self, r, frame_idx, frame_count):
-        w = r["window"]
-        center = w.size // 2
-        w.update_at(
-            r["x"] - center, r["y"] - center,
-            self._ripple_frame_bytes(r["color"], w.size, frame_idx, frame_count),
-        )
+        size, b = self._ripple_frame(r["color"], frame_idx, frame_count)
+        center = size // 2
+        r["window"].update_at(r["x"] - center, r["y"] - center, b, size)
 
     def _render_ripples(self):
         now = time.monotonic()
@@ -875,28 +1120,57 @@ class MouseCircle:
         self.ripples = alive
 
     def _render(self):
+        """Draws one frame. Returns True while anything is happening (the
+        cursor moved, a button is held, a ripple is playing), which keeps the
+        loop polling at TARGET_FPS."""
         try:
             x, y = win32api.GetCursorPos()
         except Exception:
-            return
+            return False
         pressed = self._poll_buttons(x, y)
+        moved = (x, y) != self._last_pos
         if RING_ENABLED:
             color = pressed or _IDLE_RGB
             if not self._cursor_drawn or color != self._last_color:
                 self.cursor_window.update_at_cursor(x, y, self._cursor_bytes(color))
                 self._cursor_drawn = True
-            elif (x, y) != self._last_pos:
+            elif moved:
                 self.cursor_window.move_to_cursor(x, y)
-            self._last_pos = (x, y)
             self._last_color = color
+        self._last_pos = (x, y)
         self._render_ripples()
+        return moved or pressed is not None or bool(self.ripples)
 
     def post_exit(self):
         self.running = False
         if self.cursor_window is not None:
             self.cursor_window.post_exit()
 
+    def _pump(self, msg):
+        while user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
+            if msg.message == WM_QUIT:
+                self.running = False
+                return
+            user32.TranslateMessage(byref(msg))
+            user32.DispatchMessageW(byref(msg))
+
     def run(self):
+        try:
+            self._run()
+        finally:
+            try:
+                self._set_raw_input(False)
+            except Exception:
+                pass
+            self._release_all_ripples()
+            for w in self._ripple_pool:
+                w.destroy()
+            self._ripple_pool = []
+            if self.cursor_window is not None:
+                self.cursor_window.destroy()
+            _free_scratch_dibs()
+
+    def _run(self):
         self.cursor_window = LayeredWindow(CURSOR_WINDOW_SIZE, session_notify=True)
         self.cursor_window.on_session_change = self._on_session_change
         self.cursor_window.on_display_change = self._on_display_change
@@ -912,50 +1186,60 @@ class MouseCircle:
         msg = MSG()
         next_tick = time.monotonic()
         next_topmost = next_tick + TOPMOST_REASSERT_INTERVAL
+        last_active = next_tick
         while self.running:
-            while user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
-                if msg.message == WM_QUIT:
-                    self.running = False
-                    break
-                user32.TranslateMessage(byref(msg))
-                user32.DispatchMessageW(byref(msg))
+            self._pump(msg)
             if not self.running:
                 break
             if self._settings_pending:
                 self._apply_settings()
+                last_active = time.monotonic()
             desired_cursor_shown = self._cursor_wanted()
             if desired_cursor_shown != self._cursor_shown:
                 self.cursor_window.show(desired_cursor_shown)
                 self._cursor_shown = desired_cursor_shown
                 if not desired_cursor_shown:
                     self._cursor_drawn = False
-            if self.enabled and self.visible:
-                try:
-                    self._render()
-                except Exception as e:
-                    sys.stderr.write(f"render error: {e}\n")
-                    time.sleep(0.5)
-            elif self.ripples:
-                self._release_all_ripples()
-            now_mono = time.monotonic()
-            if now_mono >= next_topmost:
+
+            if not (self.enabled and self.visible):
+                # Off or locked: nothing to draw, so sleep until a message
+                # (enable, unlock, settings, exit) instead of ticking.
+                if self.ripples:
+                    self._release_all_ripples()
+                self._set_raw_input(False)
+                self._wait()
+                next_tick = last_active = time.monotonic()
+                continue
+
+            try:
+                if self._render():
+                    last_active = time.monotonic()
+            except Exception as e:
+                sys.stderr.write(f"render error: {e}\n")
+                time.sleep(0.5)
+            now = time.monotonic()
+            if self._prewarm is not None:
+                last_active = now
+            if now >= next_topmost:
                 if desired_cursor_shown:
                     self.cursor_window.bring_to_top()
-                next_topmost = now_mono + TOPMOST_REASSERT_INTERVAL
+                next_topmost = now + TOPMOST_REASSERT_INTERVAL
+
+            if now - last_active >= IDLE_AFTER and self._set_raw_input(True):
+                # Idle: sleep until the mouse reports input, a message comes
+                # in, the slow fallback poll, or the next topmost reassert.
+                self._wait(min(IDLE_POLL_INTERVAL, max(0.0, next_topmost - now)))
+                next_tick = time.monotonic()
+                continue
+            self._set_raw_input(False)
+
             next_tick += 1 / TARGET_FPS
-            if self.enabled:
-                self._run_prewarm(next_tick)
+            self._run_prewarm(next_tick)
             sleep = next_tick - time.monotonic()
             if sleep > 0:
                 time.sleep(sleep)
             else:
                 next_tick = time.monotonic()
-        self._release_all_ripples()
-        for w in self._ripple_pool:
-            w.destroy()
-        self._ripple_pool = []
-        if self.cursor_window is not None:
-            self.cursor_window.destroy()
 
 
 # dimmer
@@ -971,7 +1255,19 @@ def _desktop_display_names():
     return names
 
 
-def gamma_set_scale(s):
+def _gamma_ramp(s, nudge=False):
+    ramp = (wintypes.WORD * 768)()
+    for i in range(256):
+        ramp[i] = ramp[256 + i] = ramp[512 + i] = min(65535, round(i * 257 * s))
+    if nudge:
+        # One step off at the top entry: invisible, but a different ramp, so
+        # the driver can't skip it as unchanged.
+        for c in (255, 511, 767):
+            ramp[c] = ramp[c] - 1 if ramp[c] else 1
+    return ramp
+
+
+def gamma_set_scale(s, force=False):
     """Scales every display's hardware gamma ramp by s; False if any display
     refused it.
 
@@ -980,20 +1276,100 @@ def gamma_set_scale(s):
     API's full-screen color effect, which spares the cursor, keeps G-SYNC from
     engaging. Windows refuses ramps this far from identity unless
     HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM has
-    GdiIcmGammaRange = 256."""
+    GdiIcmGammaRange = 256.
+
+    force first sets a ramp one step away, so a display whose hardware lost
+    the ramp (monitor sleep, a DisplayPort relink) gets it again even if
+    Windows still reports the old ramp and would skip an identical one."""
     s = max(0.0, min(1.0, s))
-    ramp = (wintypes.WORD * 768)()
-    for i in range(256):
-        ramp[i] = ramp[256 + i] = ramp[512 + i] = min(65535, round(i * 257 * s))
+    ramp = _gamma_ramp(s)
+    nudged = _gamma_ramp(s, nudge=True) if force else None
     ok = True
     for name in _desktop_display_names():
         hdc = gdi32.CreateDCW(name, None, None, None)
         if not hdc:
             ok = False
             continue
+        if nudged is not None:
+            gdi32.SetDeviceGammaRamp(hdc, byref(nudged))
         ok = bool(gdi32.SetDeviceGammaRamp(hdc, byref(ramp))) and ok
         gdi32.DeleteDC(hdc)
     return ok
+
+
+# Entries sampled when reading a ramp back, and how far (out of 65535) an
+# entry may sit from the expected value; drivers can round to 10 bits.
+_GAMMA_SAMPLES = (32, 64, 128, 192, 255)
+_GAMMA_TOLERANCE = 1024
+
+
+def _ramp_near(ramp, s):
+    return all(
+        abs(ramp[c * 256 + i] - min(65535, round(i * 257 * s))) <= _GAMMA_TOLERANCE
+        for c in range(3) for i in _GAMMA_SAMPLES)
+
+
+def gamma_reset_displays(s):
+    """Names of displays whose ramp reads back as identity although s calls
+    for a dim, i.e. something reset it (driver, monitor wake, calibration
+    loader). A ramp some other program set on purpose (a game's brightness,
+    Night light, a calibration curve) is neither identity nor ours, and is
+    left alone rather than fought over."""
+    if s > 0.97:
+        return []
+    reset = []
+    ramp = (wintypes.WORD * 768)()
+    for name in _desktop_display_names():
+        hdc = gdi32.CreateDCW(name, None, None, None)
+        if not hdc:
+            continue
+        ok = gdi32.GetDeviceGammaRamp(hdc, byref(ramp))
+        gdi32.DeleteDC(hdc)
+        if ok and _ramp_near(ramp, 1.0) and not _ramp_near(ramp, s):
+            reset.append(name)
+    return reset
+
+
+def read_gamma_range():
+    """GdiIcmGammaRange from the 64-bit registry view, or None if unset."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ICM_KEY, 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            value, kind = winreg.QueryValueEx(k, GAMMA_RANGE_VALUE)
+    except OSError:
+        return None
+    return value if kind == winreg.REG_DWORD else None
+
+
+def write_gamma_range_elevated():
+    """Sets GdiIcmGammaRange = 256 with reg.exe, run as administrator, so
+    Windows shows its UAC prompt. Blocks until reg.exe ends. Returns True on
+    success, False if it failed, None if the prompt was declined."""
+    import pywintypes
+    import win32event
+    import win32process
+    from win32com.shell import shell, shellcon
+    reg = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "reg.exe")
+    params = (f'add "HKLM\\{ICM_KEY}" /v {GAMMA_RANGE_VALUE} /t REG_DWORD '
+              f'/d {GAMMA_RANGE_WANTED} /f /reg:64')
+    try:
+        info = shell.ShellExecuteEx(
+            fMask=shellcon.SEE_MASK_NOCLOSEPROCESS, lpVerb="runas",
+            lpFile=reg, lpParameters=params, nShow=win32con.SW_HIDE)
+    except pywintypes.error as e:
+        if e.winerror == 1223:  # ERROR_CANCELLED: UAC prompt declined
+            return None
+        sys.stderr.write(f"reg.exe failed to start: {e}\n")
+        return False
+    h = info["hProcess"]
+    try:
+        win32event.WaitForSingleObject(h, 30000)
+        code = win32process.GetExitCodeProcess(h)
+    finally:
+        win32api.CloseHandle(h)
+    if code != 0:
+        sys.stderr.write(f"reg.exe exited with {code}\n")
+    return code == 0 and read_gamma_range() == GAMMA_RANGE_WANTED
 
 
 class App:
@@ -1004,7 +1380,12 @@ class App:
         self._current = 0.0
         self._save_job = None
         self._settings_win = None
+        self._gamma_refused = False
         self._gamma_refused_noted = False
+        self._gamma_offer_busy = False
+        self._reapply_jobs = []
+        self._startup_job = None
+        self._startup_level = 0
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1013,7 +1394,7 @@ class App:
         gamma_set_scale(1.0)
 
         self.mouse = MouseCircle()
-        self.mouse.on_display_change = lambda: self.root.after(0, lambda: self._apply(self._current))
+        self.mouse.on_display_change = self._on_display_event_threadsafe
         self.mouse_thread = threading.Thread(target=self.mouse.run, daemon=True)
         self.mouse_thread.start()
         self.mouse._ready.wait(timeout=5)
@@ -1043,6 +1424,12 @@ class App:
         def mouse_checked(_item):
             return self.mouse.enabled
 
+        def on_deeper(_icon, _item):
+            self.root.after(0, self._offer_gamma_range)
+
+        def deeper_visible(_item):
+            return read_gamma_range() != GAMMA_RANGE_WANTED
+
         self.tray = pystray.Icon(
             "mousecircledim",
             make_tray_icon(),
@@ -1053,31 +1440,196 @@ class App:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Mouse circle", on_mouse_circle, checked=mouse_checked),
                 pystray.MenuItem("Edit settings…", self._open_settings),
+                pystray.MenuItem("Allow deeper dimming…", on_deeper, visible=deeper_visible),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", self._tray_quit),
             ),
         )
-        threading.Thread(target=self.tray.run, daemon=True).start()
+        threading.Thread(target=self.tray.run, kwargs={"setup": self._tray_ready},
+                         daemon=True).start()
 
         if INITIAL_LEVEL > 0:
-            self.root.after(0, lambda: self._set(INITIAL_LEVEL))
+            if STARTUP_DELAY > 0:
+                # A level set too dark could leave the screen unreadable from
+                # the first frame, so wait and say how to cancel.
+                self._startup_level = INITIAL_LEVEL
+                self._startup_job = self.root.after(
+                    STARTUP_DELAY * 1000, self._finish_startup)
+            else:
+                self.root.after(0, lambda: self._set(INITIAL_LEVEL))
+        self._update_title()
+        self.root.after(GAMMA_WATCH_MS, self._gamma_watch)
 
-    def _apply(self, a):
-        self._current = a
-        if gamma_set_scale(1.0 - a) or self._gamma_refused_noted:
-            return
-        self._gamma_refused_noted = True
+    # tray
+    def _tray_ready(self, icon):
+        icon.visible = True
+        if self._startup_job is not None:
+            self._notify(
+                f"Dimming to {self._startup_level}% in {STARTUP_DELAY} s. "
+                "Click the tray icon to stay undimmed.")
+
+    def _notify(self, text):
         try:
-            self.tray.notify(
-                "Windows refused the dimmed gamma ramp. Set GdiIcmGammaRange = 256 "
-                "(REG_DWORD) under HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM "
-                "and restart Windows.",
-                "MouseCircleDim",
-            )
+            self.tray.notify(text, "MouseCircleDim")
         except Exception:
             pass
 
+    def _update_title(self):
+        if self._startup_job is not None:
+            state = f"dimming to {self._startup_level}% shortly"
+        elif self.level:
+            state = f"dim {self.level}%"
+        else:
+            state = "not dimmed"
+        try:
+            self.tray.title = f"MouseCircleDim · {state}"
+        except Exception:
+            pass
+
+    def _refresh_tray(self):
+        self._update_title()
+        try:
+            self.tray.update_menu()
+        except Exception:
+            pass
+
+    # startup delay
+    def _finish_startup(self):
+        self._startup_job = None
+        self._set(self._startup_level)
+
+    def _cancel_startup(self):
+        if self._startup_job is None:
+            return False
+        try:
+            self.root.after_cancel(self._startup_job)
+        except Exception:
+            pass
+        self._startup_job = None
+        return True
+
+    # gamma
+    def _apply(self, a, force=False):
+        self._current = a
+        if gamma_set_scale(1.0 - a, force=force):
+            self._gamma_refused = False
+            return
+        self._gamma_refused = True
+        if self._gamma_refused_noted:
+            return
+        self._gamma_refused_noted = True
+        # Out of the animation tick that found it; the offer may open a dialog.
+        self.root.after(0, lambda: self._offer_gamma_range(after_refusal=True))
+
+    def _on_display_event_threadsafe(self, reason):
+        # Called on the mouse-circle thread.
+        try:
+            self.root.after(0, lambda: self._on_display_event(reason))
+        except Exception:
+            pass
+
+    def _on_display_event(self, reason):
+        """Reapply the ramp now and a few times over the next seconds, since
+        drivers can reset it after the event that told us about it."""
+        for job in self._reapply_jobs:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._reapply_jobs = []
+        if self._current <= 0:
+            return
+        sys.stderr.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reapplying gamma: {reason}\n")
+        for delay in GAMMA_REAPPLY_OFFSETS_MS:
+            self._reapply_jobs.append(self.root.after(delay, self._reapply))
+
+    def _reapply(self):
+        if self._anim_job is None and self._current > 0:
+            self._apply(self._current, force=True)
+
+    def _gamma_watch(self):
+        """Catches a reset that came without any event we listen for."""
+        try:
+            if (self._current > 0 and self._anim_job is None
+                    and not self._gamma_refused):
+                reset = gamma_reset_displays(1.0 - self._current)
+                if reset:
+                    sys.stderr.write(
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S')} gamma was reset on "
+                        f"{', '.join(reset)}; reapplying\n")
+                    self._apply(self._current, force=True)
+        except Exception as e:
+            sys.stderr.write(f"gamma watch failed: {e}\n")
+        self.root.after(GAMMA_WATCH_MS, self._gamma_watch)
+
+    def _ask(self, title, text):
+        """Yes/no dialog that comes up in front, though the root is hidden."""
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.attributes("-topmost", True)
+        try:
+            return messagebox.askyesno(title, text, parent=top)
+        finally:
+            top.destroy()
+
+    def _offer_gamma_range(self, after_refusal=False):
+        """Offers to set GdiIcmGammaRange, which Windows needs before it
+        accepts ramps dark enough for the deeper levels. Writes nothing
+        unless the user says yes here and again at Windows' UAC prompt."""
+        if self._gamma_offer_busy:
+            return
+        current = read_gamma_range()
+        if current == GAMMA_RANGE_WANTED:
+            if after_refusal:
+                self._notify(
+                    "Windows refused this dim level although deeper dimming is "
+                    "allowed. Restart Windows if you allowed it recently.")
+            else:
+                self._notify("Deeper dimming is already allowed.")
+            return
+        lead = ("Windows refused to dim this far. " if after_refusal else "")
+        if not self._ask(
+                "Allow deeper dimming?",
+                lead + "Windows limits how dark a display's gamma ramp may go. "
+                f"MouseCircleDim can set {GAMMA_RANGE_VALUE} = {GAMMA_RANGE_WANTED} "
+                f"under HKLM\\{ICM_KEY} to lift that limit.\n\n"
+                "Windows will ask for administrator permission. Some PCs need a "
+                "restart before it takes effect.\n\nSet it now?"):
+            return
+        self._gamma_offer_busy = True
+
+        def work():
+            try:
+                result = write_gamma_range_elevated()
+            except Exception as e:
+                sys.stderr.write(f"setting {GAMMA_RANGE_VALUE} failed: {e}\n")
+                result = False
+            try:
+                self.root.after(0, lambda: self._gamma_range_done(result))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _gamma_range_done(self, result):
+        self._gamma_offer_busy = False
+        self._refresh_tray()
+        if result is None:
+            return  # UAC prompt declined
+        if not result:
+            self._notify(f"Couldn't set {GAMMA_RANGE_VALUE}. Nothing was changed.")
+            return
+        if self._current <= 0 or gamma_set_scale(1.0 - self._current):
+            self._gamma_refused = False
+            self._notify("Deeper dimming is allowed now.")
+        else:
+            self._notify("Deeper dimming is allowed. Restart Windows to finish.")
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            self._settings_win.event_generate("<<GammaRangeChanged>>")
+
+    # levels
     def _set(self, p):
+        self._cancel_startup()
         self.level = p
         if p > 0:
             self.last_nonzero = p
@@ -1085,10 +1637,7 @@ class App:
         _cfg["dim"]["LAST_LEVEL"] = str(p)
         _cfg["dim"]["LAST_NONZERO"] = str(self.last_nonzero)
         self._schedule_save()
-        try:
-            self.tray.update_menu()
-        except Exception:
-            pass
+        self._refresh_tray()
 
     def _schedule_save(self, delay_ms=3000):
         if self._save_job is not None:
@@ -1143,22 +1692,24 @@ class App:
         self._anim_job = self.root.after(step_ms, tick)
 
     def _toggle(self):
+        if self._startup_job is not None:
+            # Clicked while the startup dim is pending: stay undimmed.
+            self._set(0)
+            return
         self._set(0 if self.level > 0 else self.last_nonzero)
 
     def _toggle_mouse_circle(self):
         self.mouse.set_enabled(not self.mouse.enabled)
         _cfg["circle"]["ENABLED"] = "true" if self.mouse.enabled else "false"
         self._schedule_save()
-        try:
-            self.tray.update_menu()
-        except Exception:
-            pass
+        self._refresh_tray()
 
     def _open_settings(self, _icon=None, _item=None):
         self.root.after(0, self._show_settings_window)
 
     def _show_settings_window(self):
         if self._settings_win is not None and self._settings_win.winfo_exists():
+            self._settings_win.deiconify()
             self._settings_win.lift()
             self._settings_win.focus_force()
             return
@@ -1213,6 +1764,10 @@ class App:
             if not batch["active"]:
                 apply_changes()
 
+        heading_font = tkfont.nametofont("TkDefaultFont").copy()
+        heading_font.configure(weight="bold")
+        win._heading_font = heading_font  # keep alive with the window
+
         def reset_all():
             batch["active"] = True
             try:
@@ -1222,7 +1777,9 @@ class App:
                 batch["active"] = False
             apply_changes()
 
-        for row, (key, label, kind, lo, hi, step) in enumerate(CIRCLE_FIELDS):
+        tk.Label(frame, text="Mouse circle", font=heading_font,
+                 anchor="w").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        for row, (key, label, kind, lo, hi, step) in enumerate(CIRCLE_FIELDS, start=1):
             tk.Label(frame, text=label, anchor="w").grid(
                 row=row, column=0, sticky="w", padx=(0, 10), pady=2)
 
@@ -1280,8 +1837,52 @@ class App:
                 reset_actions.append(
                     lambda v=var, fmt=fmt, d=default_str: v.set(fmt % float(d)))
 
+        # Dimming
+        row = len(CIRCLE_FIELDS) + 1
+        tk.Label(frame, text="Dimming", font=heading_font,
+                 anchor="w").grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        row += 1
+        tk.Label(frame, text="Startup delay (s)", anchor="w").grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+
+        def build_delay_edit(var):
+            def on_edit():
+                global STARTUP_DELAY
+                try:
+                    v = _clamp(int(float(var.get())), 0, STARTUP_DELAY_MAX)
+                except ValueError:
+                    return
+                STARTUP_DELAY = v
+                _cfg["dim"]["STARTUP_DELAY"] = str(v)
+                self._schedule_save()
+            return on_edit
+        sp, delay_var = make_spin(frame, "int", 0, STARTUP_DELAY_MAX, 1,
+                                  STARTUP_DELAY, build_delay_edit)
+        sp.grid(row=row, column=1, sticky="w", pady=2)
+        reset_actions.append(lambda v=delay_var: v.set(_DEFAULTS["dim"]["STARTUP_DELAY"]))
+        row += 1
+
+        tk.Label(frame, text="Deeper dimming", anchor="w").grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+        deeper = tk.Frame(frame)
+        deeper.grid(row=row, column=1, sticky="w", pady=2)
+        deeper_label = tk.Label(deeper, anchor="w")
+        deeper_label.pack(side="left")
+        deeper_btn = tk.Button(deeper, text="Allow…", command=self._offer_gamma_range)
+
+        def refresh_deeper(_e=None):
+            if read_gamma_range() == GAMMA_RANGE_WANTED:
+                deeper_label.config(text="Allowed")
+                deeper_btn.pack_forget()
+            else:
+                deeper_label.config(text="Limited by Windows")
+                deeper_btn.pack(side="left", padx=(8, 0))
+        refresh_deeper()
+        win.bind("<<GammaRangeChanged>>", refresh_deeper)
+        row += 1
+
         btns = tk.Frame(frame)
-        btns.grid(row=len(CIRCLE_FIELDS), column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        btns.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         tk.Button(btns, text="Defaults", command=reset_all).pack(side="left", padx=4)
         tk.Button(btns, text="Close", command=lambda: on_close()).pack(side="right", padx=4)
 
@@ -1291,17 +1892,27 @@ class App:
             self._settings_win = None
 
         win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Escape>", lambda _e: on_close())
+        # Opened from the tray, the window would otherwise come up behind
+        # whatever has focus.
+        win.lift()
+        win.attributes("-topmost", True)
+        win.after(200, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+        win.focus_force()
 
     def _tray_quit(self, _icon, _item):
         self.root.after(0, self.quit)
 
     def quit(self):
+        self._cancel_startup()
         try:
             self._flush_save()
         except Exception:
             pass
         try:
             self.mouse.post_exit()
+            # Let it destroy its windows and DIBs before the process ends.
+            self.mouse_thread.join(timeout=1.0)
         except Exception:
             pass
         try:
@@ -1322,4 +1933,11 @@ class App:
 
 
 if __name__ == "__main__":
-    App().run()
+    try:
+        App().run()
+    finally:
+        # Also after a crash in the main thread: don't leave the screen dimmed.
+        try:
+            gamma_set_scale(1.0)
+        except Exception:
+            pass
