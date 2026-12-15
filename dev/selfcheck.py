@@ -13,6 +13,9 @@ import ctypes
 import importlib.machinery
 import importlib.util
 import sys
+
+sys.dont_write_bytecode = True  # keep __pycache__ out of the synced folder
+
 import threading
 import time
 from ctypes import wintypes
