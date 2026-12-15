@@ -1583,18 +1583,20 @@ class App:
             if after_refusal:
                 self._notify(
                     "Windows refused this dim level although deeper dimming is "
-                    "allowed. Restart Windows if you allowed it recently.")
+                    "allowed. Sign out of Windows and back in if you allowed it recently.")
             else:
                 self._notify("Deeper dimming is already allowed.")
             return
         lead = ("Windows refused to dim this far. " if after_refusal else "")
         if not self._ask(
                 "Allow deeper dimming?",
-                lead + "Windows limits how dark a display's gamma ramp may go. "
+                lead + "Windows limits how dark a display's gamma ramp may go "
+                "(about 50% dim). "
                 f"MouseCircleDim can set {GAMMA_RANGE_VALUE} = {GAMMA_RANGE_WANTED} "
                 f"under HKLM\\{ICM_KEY} to lift that limit.\n\n"
-                "Windows will ask for administrator permission. Some PCs need a "
-                "restart before it takes effect.\n\nSet it now?"):
+                "It's a one-time change. Windows will ask for administrator "
+                "permission, and it takes effect after you sign out and back "
+                "in.\n\nSet it now?"):
             return
         self._gamma_offer_busy = True
 
@@ -1623,7 +1625,7 @@ class App:
             self._gamma_refused = False
             self._notify("Deeper dimming is allowed now.")
         else:
-            self._notify("Deeper dimming is allowed. Restart Windows to finish.")
+            self._notify("Deeper dimming is allowed. Sign out of Windows and back in to finish.")
         if self._settings_win is not None and self._settings_win.winfo_exists():
             self._settings_win.event_generate("<<GammaRangeChanged>>")
 

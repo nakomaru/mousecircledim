@@ -5,7 +5,7 @@ A small Windows tray app with two features:
 - A click-through topmost ring that follows the cursor, with color-coded click ripples (left / right / middle).
 - A global screen dimmer that scales each display's hardware gamma ramp, so it dims everything on screen, the cursor included, without touching composition: fullscreen flip and G-SYNC/VRR keep working.
 
-Dimming past what Windows allows by default needs `GdiIcmGammaRange` (REG_DWORD) set to `256` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM`. The first time Windows refuses a dim level, the app offers to set it for you; so do **Allow deeper dimming…** in the tray menu and the settings window, which show while it isn't set. Nothing is written unless you say yes there and again at Windows' administrator prompt. Some PCs need a restart before it takes effect. To set it by hand:
+Dimming past what Windows allows by default (about 50%) needs `GdiIcmGammaRange` (REG_DWORD) set to `256` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM`. The first time Windows refuses a dim level, the app offers to set it for you; so do **Allow deeper dimming…** in the tray menu and the settings window, which show while it isn't set. It's a one-time change that needs administrator rights, so nothing is written unless you say yes there and again at Windows' administrator prompt. It takes effect after you sign out and back in. Everything else (reapplying gamma, the startup delay) happens on its own without asking. To set it by hand:
 
 ```
 reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM" /v GdiIcmGammaRange /t REG_DWORD /d 256 /f
